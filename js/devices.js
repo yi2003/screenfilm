@@ -49,7 +49,8 @@ export function getFelt(w, h) {
 }
 
 export function layoutDevice(spec, viewW, viewH) {
-  const padX = Math.max(24, viewW * 0.08);
+  const isWideOnTall = spec.bodyW > spec.bodyH && viewW < viewH;
+  const padX = isWideOnTall ? Math.max(12, viewW * 0.03) : Math.max(24, viewW * 0.08);
   const padY = Math.max(72, viewH * 0.14);
   const scale = Math.min((viewW - padX * 2) / spec.bodyW, (viewH - padY * 2) / spec.bodyH);
   const bodyW = spec.bodyW * scale;
@@ -411,6 +412,16 @@ export function filmCutout(layout) {
   return { x: ix, y: iy, w: iw, h: ih, r: ih / 2 };
 }
 
+function addRoundedRectSubpath(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
 export function drawFilmSheet(ctx, film, { cutout, sheen, tint = 0.1, lift = 0, shadow = true }) {
   ctx.save();
   if (shadow && lift > 0) {
@@ -418,27 +429,35 @@ export function drawFilmSheet(ctx, film, { cutout, sheen, tint = 0.1, lift = 0, 
     ctx.shadowBlur = 10 + lift * 2;
     ctx.shadowOffsetY = lift * 0.8;
   }
-  roundedRectPath(ctx, film.x, film.y, film.w, film.h, film.r);
-  ctx.fillStyle = `rgba(200, 220, 235, ${0.06 + tint})`;
-  ctx.fill();
-  ctx.shadowColor = 'transparent';
-
+  ctx.beginPath();
+  addRoundedRectSubpath(ctx, film.x, film.y, film.w, film.h, film.r);
   if (cutout) {
-    ctx.globalCompositeOperation = 'destination-out';
-    roundedRectPath(ctx, cutout.x, cutout.y, cutout.w, cutout.h, cutout.r);
-    ctx.fill();
-    ctx.globalCompositeOperation = 'source-over';
+    addRoundedRectSubpath(ctx, cutout.x, cutout.y, cutout.w, cutout.h, cutout.r);
   }
+  ctx.fillStyle = `rgba(200, 220, 235, ${0.06 + tint})`;
+  ctx.fill('evenodd');
+  ctx.shadowColor = 'transparent';
 
   roundedRectPath(ctx, film.x, film.y, film.w, film.h, film.r);
   ctx.strokeStyle = 'rgba(255,255,255,0.5)';
   ctx.lineWidth = 1.1;
   ctx.stroke();
 
-  // sheen, excluding the camera cutout
+  if (cutout) {
+    roundedRectPath(ctx, cutout.x, cutout.y, cutout.w, cutout.h, cutout.r);
+    ctx.strokeStyle = 'rgba(255,255,255,0.38)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // sheen, excluding the camera cutout via evenodd clip (never destination-out)
   ctx.save();
-  roundedRectPath(ctx, film.x, film.y, film.w, film.h, film.r);
-  ctx.clip();
+  ctx.beginPath();
+  addRoundedRectSubpath(ctx, film.x, film.y, film.w, film.h, film.r);
+  if (cutout) {
+    addRoundedRectSubpath(ctx, cutout.x, cutout.y, cutout.w, cutout.h, cutout.r);
+  }
+  ctx.clip('evenodd');
   const t = sheen ?? 0;
   const gx = film.x + film.w * ((t * 0.7) % 1.4 - 0.2);
   const sg = ctx.createLinearGradient(gx, film.y, gx + film.w * 0.35, film.y + film.h * 0.2);
@@ -447,11 +466,6 @@ export function drawFilmSheet(ctx, film, { cutout, sheen, tint = 0.1, lift = 0, 
   sg.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = sg;
   ctx.fillRect(film.x, film.y, film.w, film.h);
-  if (cutout) {
-    ctx.globalCompositeOperation = 'destination-out';
-    roundedRectPath(ctx, cutout.x, cutout.y, cutout.w, cutout.h, cutout.r);
-    ctx.fill();
-  }
   ctx.restore();
   ctx.restore();
 }

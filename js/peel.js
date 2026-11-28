@@ -5,18 +5,18 @@ import {
 } from './math.js';
 
 export function tabRect(film) {
-  const tw = Math.max(28, film.w * 0.22);
-  const th = Math.max(16, Math.min(22, film.h * 0.08));
+  const tw = Math.max(30, film.w * 0.24);
+  const th = Math.max(18, Math.min(24, film.h * 0.09));
   return {
-    x: film.x + film.w - tw - Math.max(18, film.r * 0.8),
-    y: film.y + film.h - 2,
+    x: film.x + film.w - tw - Math.max(16, film.r * 0.75),
+    y: film.y - th + 3,
     w: tw,
     h: th,
     r: 5,
   };
 }
 
-export function tabHit(film, x, y, pad = 16) {
+export function tabHit(film, x, y, pad = 18) {
   const t = tabRect(film);
   return x >= t.x - pad && x <= t.x + t.w + pad && y >= t.y - pad && y <= t.y + t.h + pad;
 }
@@ -28,10 +28,10 @@ export function filmWithTabPoly(film) {
   return { body, tab };
 }
 
-function cornerOfFilm(film, which = 'br') {
+function cornerOfFilm(film, which = 'tr') {
   const t = tabRect(film);
-  if (which === 'br') return { x: t.x + t.w * 0.7, y: t.y + t.h * 0.7 };
-  return { x: film.x + film.w, y: film.y + film.h };
+  if (which === 'tr') return { x: t.x + t.w * 0.5, y: t.y + t.h * 0.5 };
+  return { x: film.x + film.w, y: film.y };
 }
 
 export function makePeel(film) {
@@ -46,6 +46,7 @@ export function makePeel(film) {
     jerks: 0,
     lastSpeed: 0,
     lastDir: 0,
+    staticLevel: 0,
   };
 }
 
@@ -59,23 +60,31 @@ export function updatePeel(peel, film, pointer, dt) {
   const dist = Math.hypot(dx, dy);
   const speed = dt > 0 ? Math.hypot(pointer.vx || 0, pointer.vy || 0) : 0;
   if (speed > peel.maxSpeed) peel.maxSpeed = speed;
-  if (peel.lastSpeed > 40 && speed < 15) peel.jerks += 1;
+  if (peel.lastSpeed > 180 && speed < 35) {
+    peel.jerks += 1;
+    peel.staticLevel = Math.min(1, peel.staticLevel + 0.45);
+  } else if (speed > 1100) {
+    peel.staticLevel = Math.min(1, peel.staticLevel + dt * 2.2);
+  } else {
+    peel.staticLevel = Math.max(0, peel.staticLevel - dt * 1.4);
+  }
   peel.lastSpeed = speed;
   peel.dist = dist;
 
-  // Fold travels from the tab corner INTO the sheet. Drag distance
-  // drives progress, so pulling the tab down (the natural gesture)
-  // still peels the backing back over the film.
-  const far = Math.hypot(film.w, film.h);
-  peel.t = saturate(dist / (far * 0.92));
-
-  const start = { x: film.x + film.w, y: film.y + film.h };
-  const opp = { x: film.x, y: film.y };
+  // Fold travels from the top-right tab corner down-left across the sheet,
+  // giving the user the entire screen height to drag downward naturally.
+  const start = { x: film.x + film.w, y: film.y };
+  const opp = { x: film.x, y: film.y + film.h };
   const ix = opp.x - start.x;
   const iy = opp.y - start.y;
   const il = Math.hypot(ix, iy) || 1;
   const ux = ix / il;
   const uy = iy / il;
+
+  const proj = dx * ux + dy * uy;
+  const effective = Math.max(proj, dy * 0.94, -dx * 0.88, 0);
+  peel.t = saturate(effective / (il * 0.78));
+
   const M = {
     x: start.x + ux * peel.t * il,
     y: start.y + uy * peel.t * il,
@@ -87,7 +96,7 @@ export function updatePeel(peel, film, pointer, dt) {
   peel.ny = ny;
   peel.M = M;
 
-  if (peel.t >= 0.96) peel.complete = true;
+  if (peel.t >= 0.95) peel.complete = true;
   return peel;
 }
 
@@ -107,7 +116,7 @@ export function drawBacking(ctx, film, peel, textures, cutout) {
   const tab = tabRect(film);
 
   if (!peel || peel.t < 0.012 || !peel.M) {
-    drawBackingPoly(ctx, body, textures, 0, cutout);
+    drawBackingPoly(ctx, body, film, textures, 0, cutout);
     drawTab(ctx, tab, false);
     return;
   }
@@ -117,7 +126,7 @@ export function drawBacking(ctx, film, peel, textures, cutout) {
   const peeled = clipPair([body], M.x, M.y, -nx, -ny);
   const flaps = peeled.map((poly) => poly.map((p) => reflectPoint(p, M.x, M.y, nx, ny)));
 
-  for (const poly of attached) drawBackingPoly(ctx, poly, textures, 0, cutout);
+  for (const poly of attached) drawBackingPoly(ctx, poly, film, textures, 0, cutout);
 
   if (attached[0] && flaps[0]) drawCurl(ctx, attached[0], flaps[0], M, nx, ny);
 
@@ -130,11 +139,38 @@ export function drawBacking(ctx, film, peel, textures, cutout) {
   for (const flap of flaps) {
     ctx.fillStyle = '#d5d1c8';
     fillPoly(ctx, flap);
-    drawBackingPoly(ctx, flap, textures, 0.15);
+    drawBackingPoly(ctx, flap, film, textures, 0.15, null);
   }
 
   const tabOnFlap = tabPolySrc.map((p) => reflectPoint(p, M.x, M.y, nx, ny));
   if (tabOnFlap.length >= 3) drawTabPoly(ctx, tabOnFlap);
+
+  // Subtle static-dust hint along the fold if the player peels roughly
+  if (peel.staticLevel > 0.25) {
+    drawStaticHint(ctx, attached[0], M, nx, ny, peel.staticLevel);
+  }
+}
+
+function drawStaticHint(ctx, attached, M, nx, ny, level) {
+  if (!attached || !attached.length) return;
+  const onFold = (p) => Math.abs((p.x - M.x) * nx + (p.y - M.y) * ny) < 1.5;
+  const pts = attached.filter(onFold);
+  if (pts.length < 2) return;
+  const a = pts[0], b = pts[pts.length - 1];
+  ctx.save();
+  ctx.strokeStyle = `rgba(255, 224, 175, ${0.42 * level})`;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  for (let i = 1; i <= 5; i++) {
+    const t = i / 6;
+    const x = a.x + (b.x - a.x) * t;
+    const y = a.y + (b.y - a.y) * t;
+    const s = 4 + ((i * 7) % 5);
+    ctx.moveTo(x - nx * 2, y - ny * 2);
+    ctx.lineTo(x + nx * s + (i % 2 ? 3 : -3), y + ny * s);
+  }
+  ctx.stroke();
+  ctx.restore();
 }
 
 
@@ -163,22 +199,39 @@ function addCutoutPath(ctx, cutout) {
   ctx.closePath();
 }
 
-function drawBackingPoly(ctx, poly, textures, dim = 0, cutout = null) {
+function drawBackingPoly(ctx, poly, film, textures, dim = 0, cutout = null) {
   if (!poly || poly.length < 3) return;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of poly) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const bw = Math.max(1, maxX - minX);
+  const bh = Math.max(1, maxY - minY);
+
   ctx.save();
-  ctx.fillStyle = dim ? `rgba(232,228,220,${1 - dim})` : '#efece5';
+  // Clip to the backing polygon first so cutout evenodd never inverts outside the fold
   ctx.beginPath();
   ctx.moveTo(poly[0].x, poly[0].y);
   for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y);
   ctx.closePath();
-  addCutoutPath(ctx, cutout);
+  ctx.clip();
+
+  ctx.fillStyle = dim ? `rgba(232,228,220,${1 - dim})` : '#efece5';
+  ctx.beginPath();
+  ctx.rect(minX - 4, minY - 4, bw + 8, bh + 8);
+  if (cutout) addCutoutPath(ctx, cutout);
   ctx.fill('evenodd');
+
   if (textures && textures.backing) {
     ctx.clip('evenodd');
     ctx.globalAlpha = 0.35;
-    ctx.drawImage(textures.backing, 0, 0);
+    ctx.drawImage(textures.backing, minX, minY, bw, bh);
   }
   ctx.restore();
+
   ctx.save();
   ctx.strokeStyle = 'rgba(0,0,0,0.08)';
   ctx.lineWidth = 1;

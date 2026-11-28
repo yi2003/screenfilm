@@ -56,25 +56,22 @@ export function spawnBubbles({ film, dx, dy, angle, dust, rng }) {
   }
 
   for (const d of dust) {
-    bubbles.push(makeBubble(d.x, d.y, 5 + rng() * 5, true, d.id));
+    bubbles.push(makeBubble(d.x, d.y, 5 + rng() * 5, true, d.id, d.x, d.y));
   }
   return bubbles;
 }
 
-function makeBubble(x, y, r, anchored, dustId) {
-  return { x, y, r, vx: 0, vy: 0, anchored: !!anchored, dustId, gone: false, pop: 0 };
+function makeBubble(x, y, r, anchored, dustId, anchorX = x, anchorY = y) {
+  return { x, y, r, vx: 0, vy: 0, anchored: !!anchored, dustId, anchorX, anchorY, gone: false, pop: 0 };
 }
 
 export function stepBubbles(bubbles, { film, squeegee, dt, onPop }) {
-  const damp = Math.pow(0.08, dt); // strong damping ~0.88 per 16ms? wait
   const dampV = Math.exp(-5 * dt);
 
   if (squeegee && squeegee.active) {
     const { ax, ay, bx, by, vx, vy, width } = squeegee;
     const speed = Math.hypot(vx, vy);
     if (speed > 8) {
-      const mx = (ax + bx) / 2;
-      const my = (ay + by) / 2;
       const len = Math.hypot(bx - ax, by - ay) || 1;
       const tx = (bx - ax) / len;
       const ty = (by - ay) / len;
@@ -91,14 +88,13 @@ export function stepBubbles(bubbles, { film, squeegee, dt, onPop }) {
         const d = Math.hypot(b.x - qx, b.y - qy);
         const reach = width * 0.5 + b.r;
         if (d < reach) {
-          const influence = (1 - d / reach) * (b.anchored ? 0.18 : 1);
+          const influence = (1 - d / reach) * (b.anchored ? 0.28 : 1);
           const push = speed * influence * 1.6;
           b.vx += px * push;
           b.vy += py * push;
           // slight carry along the blade
           b.vx += tx * push * 0.05;
           b.vy += ty * push * 0.05;
-          void mx; void my;
         }
       }
     }
@@ -106,12 +102,25 @@ export function stepBubbles(bubbles, { film, squeegee, dt, onPop }) {
 
   for (const b of bubbles) {
     if (b.gone) continue;
+    if (b.anchored && b.anchorX != null) {
+      // Elastic tug back to the trapped dust speck so players feel why it won't leave
+      const k = 95;
+      b.vx += (b.anchorX - b.x) * k * dt;
+      b.vy += (b.anchorY - b.y) * k * dt;
+    }
     b.x += b.vx * dt;
     b.y += b.vy * dt;
     b.vx *= dampV;
     b.vy *= dampV;
-    if (b.anchored && typeof b.dustId === 'number') {
-      // spring back weakly toward dust? handled by low influence
+    if (b.anchored && b.anchorX != null) {
+      const ddx = b.x - b.anchorX;
+      const ddy = b.y - b.anchorY;
+      const maxStretch = Math.max(8, b.r * 1.05);
+      const dd = Math.hypot(ddx, ddy);
+      if (dd > maxStretch) {
+        b.x = b.anchorX + (ddx / dd) * maxStretch;
+        b.y = b.anchorY + (ddy / dd) * maxStretch;
+      }
     }
 
     const minX = film.x + b.r * 0.4;
@@ -144,6 +153,8 @@ function merge(bubbles) {
     for (let j = i + 1; j < live.length; j++) {
       const a = live[i], b = live[j];
       if (a.gone || b.gone) continue;
+      // Don't let dust-anchored bubbles permanently trap passing free bubbles
+      if (a.anchored || b.anchored) continue;
       const d = Math.hypot(a.x - b.x, a.y - b.y);
       if (d < (a.r + b.r) * 0.72) {
         const area = Math.PI * (a.r * a.r + b.r * b.r);
@@ -154,7 +165,6 @@ function merge(bubbles) {
         a.vx = (a.vx * w1 + b.vx * w2) / (w1 + w2);
         a.vy = (a.vy * w1 + b.vy * w2) / (w1 + w2);
         a.r = r;
-        a.anchored = a.anchored || b.anchored;
         b.gone = true;
         b.pop = 0;
       }
@@ -249,7 +259,8 @@ export function countLive(bubbles) {
   return bubbles.filter((b) => !b.gone).length;
 }
 
-export function cardCopy(n) {
+export function cardCopy(n, align = null) {
+  if (n <= 0 && align?.crooked) return { en: 'Zero bubbles, bold angle', ja: '気泡ゼロ、攻めの角度' };
   if (n <= 0) return { en: 'Clean room finish', ja: '工場仕上がり' };
   if (n === 1) return { en: 'One for luck', ja: 'ひとつ、お守り' };
   if (n <= 4) return { en: 'Practically invisible', ja: 'ほぼ気にならない' };

@@ -10,10 +10,14 @@ const action = $('action');
 const result = $('result');
 const resultImg = $('result-img');
 const resultCopy = $('result-copy');
+const btnShare = $('share-still');
 const btnStill = $('download-still');
 const btnClip = $('download-clip');
 const btnRetry = $('retry');
 const btnDevices = $('devices');
+const btnMute = $('mute');
+const counter = $('counter');
+const counterVal = $('counter-val');
 const select = $('select');
 
 const params = new URLSearchParams(location.search);
@@ -38,6 +42,7 @@ const game = createGame(canvas, {
   on(name, payload) {
     if (name === 'phase') onPhase(payload);
     if (name === 'canFinish') action.hidden = !payload;
+    if (name === 'count') onCount(payload);
     if (name === 'result') onResult(payload);
   },
 });
@@ -45,6 +50,16 @@ const game = createGame(canvas, {
 const detach = game.attach();
 void detach;
 window.__pita = game;
+
+function onCount(n) {
+  if (n == null) {
+    counter.hidden = true;
+    return;
+  }
+  counter.hidden = false;
+  counterVal.textContent = String(n);
+  counter.dataset.zero = n === 0 ? 'true' : 'false';
+}
 
 function showHint(phase) {
   const h = HINTS[phase];
@@ -83,8 +98,21 @@ function onPhase(phase) {
   }
 }
 
+async function stopClip() {
+  if (recording && recorder) {
+    recording = false;
+    try {
+      return await recorder.stop();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 async function startClip() {
   if (isDemo) return; // Playwright records the page instead
+  await stopClip();
   recorder = createClipRecorder(canvas);
   clipBlob = null;
   if (recorder.supported) {
@@ -93,28 +121,42 @@ async function startClip() {
   }
 }
 
+async function shareCanvasStill(canvasEl, filename, text) {
+  const blob = await new Promise((resolve) => canvasEl.toBlob(resolve, 'image/png'));
+  if (!blob) return;
+  const file = new File([blob], filename, { type: 'image/png' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: 'PitaFilm', text });
+    } catch { /* user cancelled */ }
+  }
+}
+
 async function onResult(snap) {
   action.hidden = true;
   hint.hidden = true;
+  counter.hidden = true;
   stillCanvas = renderResultStill(snap);
+  const copy = resultLines(snap.count, snap);
   resultImg.src = stillCanvas.toDataURL('image/png');
-  resultImg.alt = `${snap.count} bubbles · ${resultLines(snap.count).en}`;
-  const copy = resultLines(snap.count);
+  resultImg.alt = `${snap.count} bubbles · ${copy.en}`;
   resultCopy.innerHTML = `<strong>${snap.count}</strong><span class="lines">${copy.en}<br lang="ja">${copy.ja}</span>`;
   result.hidden = false;
   result.dataset.count = String(snap.count);
-  btnStill.onclick = () => downloadCanvas(stillCanvas, stillFilename(snap.count));
+  const filename = stillFilename(snap.count);
+  btnStill.onclick = () => downloadCanvas(stillCanvas, filename);
 
-  if (recording && recorder) {
-    const blob = await recorder.stop();
-    clipBlob = blob;
-    recording = false;
-    if (clipBlob && clipBlob.size > 0) {
-      btnClip.hidden = false;
-      btnClip.onclick = () => downloadBlob(clipBlob, `pitafilm-${snap.count}.${clipExt}`);
-    } else {
-      btnClip.hidden = true;
-    }
+  const canWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  btnShare.hidden = !canWebShare;
+  if (canWebShare) {
+    btnShare.onclick = () => shareCanvasStill(stillCanvas, filename, `${snap.count} bubbles · ${copy.en}`);
+  }
+
+  const blob = await stopClip();
+  clipBlob = blob;
+  if (clipBlob && clipBlob.size > 0) {
+    btnClip.hidden = false;
+    btnClip.onclick = () => downloadBlob(clipBlob, `pitafilm-${snap.count}.${clipExt}`);
   } else {
     btnClip.hidden = true;
   }
@@ -133,19 +175,30 @@ action.addEventListener('click', () => {
   else if (action.dataset.kind === 'done') game.finish();
 });
 
+btnMute.addEventListener('click', () => {
+  const next = !game.audio.isMuted();
+  game.audio.setMuted(next);
+  btnMute.setAttribute('aria-pressed', String(next));
+  btnMute.querySelector('.icon-sound-on').hidden = next;
+  btnMute.querySelector('.icon-sound-off').hidden = !next;
+});
+
 btnRetry.addEventListener('click', () => {
   result.hidden = true;
   stillCanvas = null;
   choose(lastDevice);
 });
 
-btnDevices.addEventListener('click', () => {
+btnDevices.addEventListener('click', async () => {
+  await stopClip();
+  game.reset();
   result.hidden = true;
   select.hidden = false;
   appEl.dataset.phase = 'select';
   canvas.dataset.phase = 'select';
   hint.hidden = true;
   action.hidden = true;
+  counter.hidden = true;
 });
 
 $('wordmark').addEventListener('click', () => {

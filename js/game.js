@@ -1,5 +1,5 @@
 /** Play loop: peel → align → place → squeegee. */
-import { clamp, lerp, hypot, pointInRoundedRect } from './math.js';
+import { clamp, lerp, hypot, pointInRoundedRect, roundedRectPath, mulberry32 } from './math.js';
 import { DEVICES, layoutDevice, drawDesk, drawDevice, drawFilmSheet, filmCutout } from './devices.js';
 import {
   makePeel, updatePeel, drawBacking, tabHit, tabRect, peelMessy,
@@ -7,7 +7,6 @@ import {
 } from './peel.js';
 import { spawnDust, spawnBubbles, stepBubbles, drawBubbles, drawDust, countLive } from './bubbles.js';
 import { createAudio } from './audio.js';
-import { mulberry32 } from './math.js';
 
 export function createGame(canvas, hooks = {}) {
   const ctx = canvas.getContext('2d');
@@ -24,14 +23,22 @@ export function createGame(canvas, hooks = {}) {
   let angle = 0;
   let lift = 16;
   let placeAnim = 0;
+  let touchedDown = false;
+  let adhereT = 0;
   let bubbles = [];
   let dust = [];
   let rng = mulberry32(1);
   let backingTex = null;
   let pointers = new Map();
-  let mode = null; // 'peel' | 'drag' | 'rotate' | 'squeegee'
+  let mode = null; // 'peel' | 'drag' | 'rotate' | 'pinch' | 'squeegee'
   let dragLast = null;
+  let dragStart = null;
   let rotateLast = null;
+  let pinchPrev = null;
+  let wasSweet = false;
+  let lastCount = -1;
+  let celebratedZero = false;
+  let sparkleT = 0;
   let squeegee = { x: 0, y: 0, rot: 0, visible: false, active: false, ax: 0, ay: 0, bx: 0, by: 0, vx: 0, vy: 0, width: 56 };
   let strokes = 0;
   let seed = 1;
@@ -70,7 +77,35 @@ export function createGame(canvas, hooks = {}) {
     };
   }
 
+  function reset() {
+    audio.stopAll();
+    phase = 'idle';
+    mode = null;
+    pointers.clear();
+    dragLast = null;
+    dragStart = null;
+    rotateLast = null;
+    pinchPrev = null;
+    wasSweet = false;
+    touchedDown = false;
+    adhereT = 0;
+    placeAnim = 0;
+    bubbles = [];
+    dust = [];
+    strokes = 0;
+    lastCount = -1;
+    celebratedZero = false;
+    sparkleT = 0;
+    squeegee.visible = false;
+    squeegee.active = false;
+    squeegee.vx = 0;
+    squeegee.vy = 0;
+    canvas.dataset.phase = 'select';
+    on('count', null);
+  }
+
   function start(id, opts = {}) {
+    audio.stopAll();
     deviceId = id;
     seed = opts.seed ?? (Math.floor(Math.random() * 0xffffffff) || 1);
     rng = mulberry32(seed);
@@ -78,15 +113,29 @@ export function createGame(canvas, hooks = {}) {
     angle = 0;
     lift = 16;
     placeAnim = 0;
+    touchedDown = false;
+    adhereT = 0;
     bubbles = [];
     dust = [];
     strokes = 0;
+    pointers.clear();
+    dragLast = null;
+    dragStart = null;
+    rotateLast = null;
+    pinchPrev = null;
+    wasSweet = false;
+    lastCount = -1;
+    celebratedZero = false;
+    sparkleT = 0;
     squeegee.visible = false;
     squeegee.active = false;
+    squeegee.vx = 0;
+    squeegee.vy = 0;
     phase = 'peel';
     relayout();
     peel = makePeel(film);
     mode = null;
+    on('count', null);
     on('phase', phase);
     canvas.dataset.phase = phase;
   }
@@ -107,24 +156,67 @@ export function createGame(canvas, hooks = {}) {
     return { x: film.x + film.w / 2, y: film.y + film.h / 2 };
   }
 
+  function toFilmLocal(x, y) {
+    const c = filmTransformCenter();
+    const dx = x - c.x, dy = y - c.y;
+    const cos = Math.cos(-angle), sin = Math.sin(-angle);
+    return { x: c.x + dx * cos - dy * sin, y: c.y + dx * sin + dy * cos };
+  }
+
+  function vecToFilmLocal(vx, vy) {
+    const cos = Math.cos(-angle), sin = Math.sin(-angle);
+    return { x: vx * cos - vy * sin, y: vx * sin + vy * cos };
+  }
+
+  function isSweetSpot() {
+    return Math.hypot(offset.x, offset.y) < 2.5 && Math.abs(angle) < 0.014;
+  }
+
+  function checkSweetSpot() {
+    const sweet = isSweetSpot();
+    if (sweet && !wasSweet) {
+      audio.snapTick();
+      if (navigator.vibrate) try { navigator.vibrate(6); } catch { /* ignore */ }
+    }
+    wasSweet = sweet;
+  }
+
+  function computePinch() {
+    const pts = [...pointers.values()];
+    if (pts.length < 2) return null;
+    const a = pts[0], b = pts[1];
+    return {
+      cx: (a.x + b.x) / 2,
+      cy: (a.y + b.y) / 2,
+      angle: Math.atan2(a.y - b.y, a.x - b.x),
+    };
+  }
+
   function pointerDown(e) {
     audio.unlock();
     canvas.setPointerCapture?.(e.pointerId);
     const p = evPoint(e);
     pointers.set(e.pointerId, { ...p, px: p.x, py: p.y, t: performance.now(), vx: 0, vy: 0 });
 
-    if (phase === 'peel' && (tabHit(film, p.x, p.y, 22) || hitFilm(film, p.x, p.y) && p.y > film.y + film.h * 0.65)) {
+    if (phase === 'peel' && (tabHit(film, p.x, p.y, 24) || (hitFilm(film, p.x, p.y) && p.y < film.y + film.h * 0.35))) {
       mode = 'peel';
       peel.pulling = true;
       audio.peelStart();
       updatePeel(peel, film, { ...p, vx: 0, vy: 0 }, 0.016);
     } else if (phase === 'align') {
-      if (nearCorner(p.x, p.y) && pointers.size === 1) {
+      if (pointers.size >= 2) {
+        mode = 'pinch';
+        dragLast = null;
+        dragStart = null;
+        rotateLast = null;
+        pinchPrev = computePinch();
+      } else if (nearCorner(p.x, p.y)) {
         mode = 'rotate';
         rotateLast = p;
       } else if (hitTransformedFilm(p.x, p.y)) {
         mode = 'drag';
         dragLast = p;
+        dragStart = p;
       }
     } else if (phase === 'squeegee') {
       mode = 'squeegee';
@@ -132,7 +224,10 @@ export function createGame(canvas, hooks = {}) {
       squeegee.visible = true;
       squeegee.x = p.x;
       squeegee.y = p.y;
+      squeegee.vx = 0;
+      squeegee.vy = 0;
       setSqueegeeBlade(p, 0, -1);
+      audio.swipeStart();
     }
   }
 
@@ -154,23 +249,40 @@ export function createGame(canvas, hooks = {}) {
     pointers.set(e.pointerId, p);
 
     if (mode === 'peel' && phase === 'peel') {
-      updatePeel(peel, film, p, 0.016);
+      const dt = prev ? clamp((now - prev.t) / 1000, 0.004, 0.05) : 0.016;
+      updatePeel(peel, film, p, dt);
       audio.peelUpdate(Math.hypot(p.vx, p.vy));
       if (peel.complete) finishPeel();
+    } else if (phase === 'align' && pointers.size >= 2) {
+      const cur = computePinch();
+      if (cur && pinchPrev) {
+        let da = cur.angle - pinchPrev.angle;
+        da = Math.atan2(Math.sin(da), Math.cos(da));
+        angle = clamp(angle + da, -0.35, 0.35);
+        offset.x += cur.cx - pinchPrev.cx;
+        offset.y += cur.cy - pinchPrev.cy;
+        applySoftSnap();
+        checkSweetSpot();
+        relayout();
+      }
+      pinchPrev = cur;
     } else if (phase === 'align' && mode === 'drag' && dragLast) {
       offset.x += p.x - dragLast.x;
       offset.y += p.y - dragLast.y;
       dragLast = p;
       applySoftSnap();
+      checkSweetSpot();
       relayout();
     } else if (phase === 'align' && mode === 'rotate' && rotateLast) {
       const c = filmTransformCenter();
       const a0 = Math.atan2(rotateLast.y - c.y, rotateLast.x - c.x);
       const a1 = Math.atan2(p.y - c.y, p.x - c.x);
-      angle += a1 - a0;
-      angle = clamp(angle, -0.35, 0.35);
+      let da = a1 - a0;
+      da = Math.atan2(Math.sin(da), Math.cos(da));
+      angle = clamp(angle + da, -0.35, 0.35);
       rotateLast = p;
       applySoftSnap();
+      checkSweetSpot();
     } else if (phase === 'squeegee' && mode === 'squeegee') {
       const vx = p.x - squeegee.x;
       const vy = p.y - squeegee.y;
@@ -178,27 +290,10 @@ export function createGame(canvas, hooks = {}) {
       squeegee.vy = p.vy;
       squeegee.x = p.x;
       squeegee.y = p.y;
-      if (Math.hypot(vx, vy) > 0.5) {
-        const len = Math.hypot(vx, vy);
+      const len = Math.hypot(vx, vy);
+      if (len > 0.5) {
         setSqueegeeBlade(p, vx / len, vy / len);
         if (len > 2) strokes += 1;
-      }
-    }
-
-    // two-pointer rotate in align
-    if (phase === 'align' && pointers.size >= 2) {
-      const pts = [...pointers.values()];
-      const a = pts[0], b = pts[1];
-      if (a.px != null && b.px != null) {
-        const a0 = Math.atan2(a.py - b.py, a.px - b.px);
-        const a1 = Math.atan2(a.y - b.y, a.x - b.x);
-        angle = clamp(angle + (a1 - a0), -0.35, 0.35);
-        const c0x = (a.px + b.px) / 2, c0y = (a.py + b.py) / 2;
-        const c1x = (a.x + b.x) / 2, c1y = (a.y + b.y) / 2;
-        offset.x += c1x - c0x;
-        offset.y += c1y - c0y;
-        applySoftSnap();
-        relayout();
       }
     }
   }
@@ -209,21 +304,66 @@ export function createGame(canvas, hooks = {}) {
     pointers.delete(e.pointerId);
     if (mode === 'peel' && phase === 'peel') {
       audio.peelStop();
-      if (peel.t > 0.92) {
+      if (peel.t > 0.9) {
         peel.complete = true;
         finishPeel();
       }
       peel.pulling = false;
+    } else if (phase === 'align' && mode === 'pinch') {
+      pinchPrev = null;
+      if (pointers.size < 2) mode = null;
     } else if (phase === 'align' && mode === 'drag' && prev) {
       const dt = Math.max(0.001, (performance.now() - prev.t) / 1000);
       const vy = (p.y - prev.y) / dt;
       const vx = (p.x - prev.x) / dt;
-      if (vy > 700 && Math.abs(vy) > Math.abs(vx) * 1.2) placeFilm();
+      const travelY = dragStart ? (p.y - dragStart.y) : 0;
+      if (vy > 1100 && Math.abs(vy) > Math.abs(vx) * 1.8 && travelY > 55) placeFilm();
     } else if (mode === 'squeegee') {
       squeegee.active = false;
+      squeegee.vx = 0;
+      squeegee.vy = 0;
+      audio.swipeStop();
       if (strokes > 0) on('canFinish', true);
     }
-    if (pointers.size === 0) mode = null;
+    if (pointers.size === 0) {
+      mode = null;
+      dragLast = null;
+      dragStart = null;
+      rotateLast = null;
+      pinchPrev = null;
+    }
+  }
+
+  function onKeyDown(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const onBtn = e.target && e.target.tagName === 'BUTTON';
+    if (phase === 'align') {
+      const step = e.shiftKey ? 4 : 1.2;
+      let moved = false;
+      if (e.key === 'ArrowLeft') { offset.x -= step; moved = true; }
+      else if (e.key === 'ArrowRight') { offset.x += step; moved = true; }
+      else if (e.key === 'ArrowUp') { offset.y -= step; moved = true; }
+      else if (e.key === 'ArrowDown') { offset.y += step; moved = true; }
+      else if (e.key === 'q' || e.key === 'Q' || e.key === '[') { angle = clamp(angle - 0.015, -0.35, 0.35); moved = true; }
+      else if (e.key === 'e' || e.key === 'E' || e.key === ']') { angle = clamp(angle + 0.015, -0.35, 0.35); moved = true; }
+      else if ((e.key === 'Enter' || e.key === ' ') && !onBtn) {
+        e.preventDefault();
+        audio.unlock();
+        placeFilm();
+        return;
+      }
+      if (moved) {
+        e.preventDefault();
+        audio.unlock();
+        checkSweetSpot();
+        relayout();
+      }
+    } else if (phase === 'squeegee' && (e.key === 'Enter' || e.key === ' ') && !onBtn) {
+      if (strokes > 0 || countLive(bubbles) === 0) {
+        e.preventDefault();
+        finish();
+      }
+    }
   }
 
   function setSqueegeeBlade(p, dx, dy) {
@@ -248,7 +388,6 @@ export function createGame(canvas, hooks = {}) {
     ];
     const c = filmTransformCenter();
     for (const [cx, cy] of corners) {
-      // rotate corner around center
       const dx = cx - c.x, dy = cy - c.y;
       const rx = c.x + dx * Math.cos(angle) - dy * Math.sin(angle);
       const ry = c.y + dx * Math.sin(angle) + dy * Math.cos(angle);
@@ -258,11 +397,8 @@ export function createGame(canvas, hooks = {}) {
   }
 
   function hitTransformedFilm(x, y) {
-    const c = filmTransformCenter();
-    const dx = x - c.x, dy = y - c.y;
-    const lx = c.x + dx * Math.cos(-angle) - dy * Math.sin(-angle);
-    const ly = c.y + dx * Math.sin(-angle) + dy * Math.cos(-angle);
-    return pointInRoundedRect(lx, ly, film.x, film.y, film.w, film.h, film.r);
+    const local = toFilmLocal(x, y);
+    return pointInRoundedRect(local.x, local.y, film.x, film.y, film.w, film.h, film.r);
   }
 
   function applySoftSnap() {
@@ -287,6 +423,7 @@ export function createGame(canvas, hooks = {}) {
     offset.y = (rng() - 0.5) * 22;
     angle = (rng() - 0.5) * 0.12;
     lift = 18;
+    wasSweet = isSweetSpot();
     relayout();
     phase = 'align';
     canvas.dataset.phase = phase;
@@ -295,36 +432,54 @@ export function createGame(canvas, hooks = {}) {
 
   function placeFilm() {
     if (phase !== 'align') return;
-    placeAnim = 1;
+    placeAnim = 0;
+    touchedDown = false;
+    adhereT = 0;
     phase = 'place';
     canvas.dataset.phase = phase;
     on('phase', phase);
   }
 
+  function onTouchdown() {
+    touchedDown = true;
+    lift = 0;
+    bubbles = spawnBubbles({ film, dx: offset.x, dy: offset.y, angle, dust, rng });
+    audio.tack();
+    audio.adhere();
+    if (navigator.vibrate) try { navigator.vibrate(12); } catch { /* ignore */ }
+  }
+
   function afterPlaced() {
-    const dx = offset.x;
-    const dy = offset.y;
-    bubbles = spawnBubbles({ film, dx, dy, angle, dust, rng });
     squeegee.visible = true;
     squeegee.x = layout.ox + layout.bodyW + 20;
     squeegee.y = layout.oy + layout.bodyH * 0.5;
     squeegee.rot = -Math.PI / 2;
+    squeegee.vx = 0;
+    squeegee.vy = 0;
     setSqueegeeBlade({ x: squeegee.x, y: squeegee.y }, 0, -1);
     lift = 0;
-    audio.tack();
-    if (navigator.vibrate) try { navigator.vibrate(12); } catch { /* ignore */ }
+    adhereT = 1;
     phase = 'squeegee';
     canvas.dataset.phase = phase;
     on('phase', phase);
-    on('canFinish', false);
+    lastCount = countLive(bubbles);
+    on('count', lastCount);
+    on('canFinish', lastCount === 0);
+    if (lastCount === 0 && !celebratedZero) {
+      celebratedZero = true;
+      sparkleT = 1;
+      audio.chime();
+    }
   }
 
   function finish() {
     if (phase !== 'squeegee' && phase !== 'place') return;
+    audio.stopAll();
     const count = countLive(bubbles);
     const snap = snapshot(count);
     phase = 'result';
     canvas.dataset.phase = phase;
+    on('count', null);
     on('phase', phase);
     on('result', snap);
     return snap;
@@ -350,22 +505,62 @@ export function createGame(canvas, hooks = {}) {
   function update(dt) {
     sheenT += dt;
     hoverPulse += dt;
+    if (sparkleT > 0) sparkleT = Math.max(0, sparkleT - dt * 1.4);
+
     if (phase === 'place') {
-      placeAnim -= dt * 3.2;
-      lift = Math.max(0, 18 * placeAnim);
-      if (placeAnim <= 0) afterPlaced();
+      placeAnim += dt * 1.45;
+      const dropSplit = 0.32;
+      if (placeAnim < dropSplit) {
+        const k = placeAnim / dropSplit;
+        lift = Math.max(0, 18 * (1 - k * k));
+      } else {
+        if (!touchedDown) onTouchdown();
+        const wave = clamp((placeAnim - dropSplit) / (1 - dropSplit), 0, 1);
+        // ease-out cubic spreading contact wave
+        adhereT = 1 - Math.pow(1 - wave, 2.4);
+        if (placeAnim >= 1) afterPlaced();
+      }
     }
+
     if (phase === 'squeegee') {
-      const blade = squeegee.active ? squeegee : null;
+      const decay = Math.exp(-16 * dt);
+      squeegee.vx *= decay;
+      squeegee.vy *= decay;
+      audio.swipeUpdate(squeegee.active ? Math.hypot(squeegee.vx, squeegee.vy) : 0);
+
+      let blade = null;
+      if (squeegee.active) {
+        const aL = toFilmLocal(squeegee.ax, squeegee.ay);
+        const bL = toFilmLocal(squeegee.bx, squeegee.by);
+        const vL = vecToFilmLocal(squeegee.vx, squeegee.vy);
+        blade = {
+          active: true,
+          ax: aL.x,
+          ay: aL.y,
+          bx: bL.x,
+          by: bL.y,
+          vx: vL.x,
+          vy: vL.y,
+          width: squeegee.width,
+        };
+      }
       stepBubbles(bubbles, {
         film,
         squeegee: blade,
         dt,
         onPop: () => audio.pop(),
       });
-    }
-    if (squeegee.active && Math.hypot(squeegee.vx, squeegee.vy) > 400) {
-      audio.swipe(Math.hypot(squeegee.vx, squeegee.vy));
+      const live = countLive(bubbles);
+      if (live !== lastCount) {
+        lastCount = live;
+        on('count', live);
+        if (live === 0 && !celebratedZero) {
+          celebratedZero = true;
+          sparkleT = 1;
+          audio.chime();
+          on('canFinish', true);
+        }
+      }
     }
   }
 
@@ -378,6 +573,7 @@ export function createGame(canvas, hooks = {}) {
 
     const cut = currentCutout();
     const c = filmTransformCenter();
+    const sweet = phase === 'align' && isSweetSpot();
 
     ctx.save();
     ctx.translate(c.x, c.y);
@@ -387,15 +583,7 @@ export function createGame(canvas, hooks = {}) {
     if (phase === 'peel') {
       drawFilmSheet(ctx, film, { cutout: cut, sheen: sheenT, tint: 0.06, lift, shadow: true });
       drawBacking(ctx, film, peel, { backing: backingTex }, cut);
-    } else if (phase === 'align' || phase === 'place') {
-      // alignment ghost
-      if (phase === 'align') {
-        ctx.save();
-        ctx.translate(-offset.x, -offset.y);
-        ctx.rotate(-angle);
-        // can't easily unrotate here; draw ghost in untransformed space later
-        ctx.restore();
-      }
+    } else if (phase === 'align') {
       drawFilmSheet(ctx, film, {
         cutout: cut,
         sheen: sheenT,
@@ -404,70 +592,133 @@ export function createGame(canvas, hooks = {}) {
         shadow: true,
       });
       drawDust(ctx, dust);
-      if (phase === 'align') drawAlignCorners(ctx, film);
+      drawAlignCorners(ctx, film, sweet);
+    } else if (phase === 'place') {
+      drawFilmSheet(ctx, film, {
+        cutout: cut,
+        sheen: sheenT,
+        tint: touchedDown ? 0.075 : 0.1,
+        lift,
+        shadow: lift > 0.5,
+      });
+      if (touchedDown) {
+        drawAdhesionWave(ctx, film, adhereT, bubbles, dust);
+      } else {
+        drawDust(ctx, dust);
+      }
     } else if (phase === 'squeegee' || phase === 'result') {
       drawFilmSheet(ctx, film, { cutout: cut, sheen: sheenT * 0.4, tint: 0.07, lift: 0, shadow: false });
-      drawDust(ctx, dust);
-      // clip bubbles to film
       ctx.save();
-      const { roundedRectPath } = { roundedRectPath: (c2, x, y, w, h, r) => {
-        r = Math.max(0, Math.min(r, w / 2, h / 2));
-        c2.beginPath();
-        c2.moveTo(x + r, y);
-        c2.arcTo(x + w, y, x + w, y + h, r);
-        c2.arcTo(x + w, y + h, x, y + h, r);
-        c2.arcTo(x, y + h, x, y, r);
-        c2.arcTo(x, y, x + w, y, r);
-        c2.closePath();
-      } };
       roundedRectPath(ctx, film.x, film.y, film.w, film.h, film.r);
       ctx.clip();
+      drawDust(ctx, dust);
       drawBubbles(ctx, bubbles);
+      if (sparkleT > 0) drawCleanSparkle(ctx, film, sparkleT);
       ctx.restore();
     }
     ctx.restore();
 
-    if (phase === 'align') drawGhost(ctx);
+    if (phase === 'align') drawGhost(ctx, sweet);
     if ((phase === 'squeegee' || (squeegee.visible && phase !== 'peel')) && phase !== 'result') {
       drawSqueegee(ctx, squeegee);
     }
   }
 
-  function drawGhost(ctx) {
+  function drawAdhesionWave(ctx, f, t, bubs, dustList) {
+    const cx = f.x + f.w / 2;
+    const cy = f.y + f.h / 2;
+    const maxR = Math.hypot(f.w, f.h) * 0.56;
+    const waveR = Math.max(4, t * maxR);
+
+    ctx.save();
+    roundedRectPath(ctx, f.x, f.y, f.w, f.h, f.r);
+    ctx.clip();
+
+    // Unbonded outer tint (subtle hazy air gap that vanishes as the wave passes)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(f.x - 4, f.y - 4, f.w + 8, f.h + 8);
+    ctx.arc(cx, cy, waveR, 0, Math.PI * 2, true);
+    ctx.fillStyle = `rgba(220, 236, 250, ${0.1 * (1 - t * 0.6)})`;
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    // Reveal trapped bubbles and dust inside the adhered contact circle
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, waveR, 0, Math.PI * 2);
+    ctx.clip();
+    drawDust(ctx, dustList);
+    drawBubbles(ctx, bubs);
+    ctx.restore();
+
+    // Soft wet-contact meniscus rim along the wavefront
+    const band = Math.max(10, Math.min(26, maxR * 0.08));
+    const inner = Math.max(0, waveR - band);
+    const outer = waveR + band * 0.45;
+    const g = ctx.createRadialGradient(cx, cy, inner, cx, cy, outer);
+    const fade = 1 - t * 0.65;
+    g.addColorStop(0, 'rgba(255,255,255,0)');
+    g.addColorStop(0.65, `rgba(180,225,255,${0.26 * fade})`);
+    g.addColorStop(0.84, `rgba(255,255,255,${0.48 * fade})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, outer, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawCleanSparkle(ctx, f, t) {
+    const p = 1 - t;
+    const gx = f.x - f.w * 0.4 + f.w * 1.8 * p;
+    const g = ctx.createLinearGradient(gx, f.y, gx + f.w * 0.35, f.y + f.h * 0.35);
+    g.addColorStop(0, 'rgba(255,255,255,0)');
+    g.addColorStop(0.5, `rgba(220,255,240,${0.35 * t})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(f.x, f.y, f.w, f.h);
+  }
+
+  function drawGhost(ctx, sweet = false) {
     const g = layout.film;
     ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-    ctx.setLineDash([4, 4]);
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    const r = g.r;
-    ctx.moveTo(g.x + r, g.y);
-    ctx.arcTo(g.x + g.w, g.y, g.x + g.w, g.y + g.h, r);
-    ctx.arcTo(g.x + g.w, g.y + g.h, g.x, g.y + g.h, r);
-    ctx.arcTo(g.x, g.y + g.h, g.x, g.y, r);
-    ctx.arcTo(g.x, g.y, g.x + g.w, g.y, r);
+    ctx.strokeStyle = sweet ? 'rgba(180,248,215,0.62)' : 'rgba(255,255,255,0.22)';
+    ctx.setLineDash(sweet ? [] : [4, 4]);
+    ctx.lineWidth = sweet ? 1.6 : 1.2;
+    roundedRectPath(ctx, g.x, g.y, g.w, g.h, g.r);
     ctx.stroke();
     ctx.restore();
   }
 
-  function drawAlignCorners(ctx, f) {
+  function drawAlignCorners(ctx, f, sweet = false) {
     ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
-    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = sweet ? 'rgba(180,248,215,0.92)' : 'rgba(255,255,255,0.72)';
+    ctx.lineWidth = sweet ? 2 : 1.6;
     ctx.lineCap = 'round';
     const len = 10;
     const corners = [
-      [f.x, f.y, 1, 1],
-      [f.x + f.w, f.y, -1, 1],
-      [f.x, f.y + f.h, 1, -1],
-      [f.x + f.w, f.y + f.h, -1, -1],
+      [f.x, f.y, 1, 1, Math.PI],
+      [f.x + f.w, f.y, -1, 1, -Math.PI / 2],
+      [f.x, f.y + f.h, 1, -1, Math.PI / 2],
+      [f.x + f.w, f.y + f.h, -1, -1, 0],
     ];
-    for (const [x, y, sx, sy] of corners) {
+    for (const [x, y, sx, sy, a0] of corners) {
       ctx.beginPath();
       ctx.moveTo(x + sx * len, y);
       ctx.lineTo(x, y);
       ctx.lineTo(x, y + sy * len);
       ctx.stroke();
+
+      // Subtle outer rotate-handle arc hint
+      ctx.save();
+      ctx.globalAlpha = sweet ? 0.45 : 0.35;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(x - sx * 2, y - sy * 2, 9, a0 + 0.25, a0 + Math.PI / 2 - 0.25);
+      ctx.stroke();
+      ctx.restore();
     }
     ctx.restore();
   }
@@ -485,13 +736,7 @@ export function createGame(canvas, hooks = {}) {
     const thick = w, long = h;
     const x = -thick / 2, y = -long / 2;
     const r = 4 * scale;
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + thick, y, x + thick, y + long, r);
-    ctx.arcTo(x + thick, y + long, x, y + long, r);
-    ctx.arcTo(x, y + long, x, y, r);
-    ctx.arcTo(x, y, x + thick, y, r);
-    ctx.closePath();
+    roundedRectPath(ctx, x, y, thick, long, r);
     const g = ctx.createLinearGradient(x, y, x + thick, y);
     g.addColorStop(0, '#e4e0d8');
     g.addColorStop(0.45, '#ffffff');
@@ -527,14 +772,17 @@ export function createGame(canvas, hooks = {}) {
     canvas.addEventListener('pointerup', pointerUp);
     canvas.addEventListener('pointercancel', pointerUp);
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       running = false;
       cancelAnimationFrame(raf);
       ro.disconnect();
+      audio.stopAll();
       canvas.removeEventListener('pointerdown', pointerDown);
       canvas.removeEventListener('pointermove', pointerMove);
       canvas.removeEventListener('pointerup', pointerUp);
       canvas.removeEventListener('pointercancel', pointerUp);
+      window.removeEventListener('keydown', onKeyDown);
     };
   }
 
@@ -563,6 +811,7 @@ export function createGame(canvas, hooks = {}) {
 
   return {
     start,
+    reset,
     attach,
     placeFilm,
     finish,

@@ -1,9 +1,20 @@
 /** 9:16 result still and optional in-browser clip. */
 import { drawDesk, drawDevice, drawFilmSheet, filmCutout, layoutDevice, DEVICES } from './devices.js';
 import { drawBubbles, drawDust, cardCopy, countLive } from './bubbles.js';
+import { roundedRectPath } from './math.js';
 
-export function resultLines(n) {
-  return cardCopy(n);
+export function alignmentSummary(snapshot) {
+  if (!snapshot) return { deg: 0, offPx: 0, crooked: false, perfect: true };
+  const deg = Math.abs((snapshot.angle || 0) * (180 / Math.PI));
+  const scale = snapshot.layoutScale || 1;
+  const offPx = Math.hypot(snapshot.offset?.x || 0, snapshot.offset?.y || 0) / scale;
+  const crooked = deg >= 2.2 || offPx >= 4.5;
+  const perfect = deg < 0.6 && offPx < 1.2;
+  return { deg, offPx, crooked, perfect };
+}
+
+export function resultLines(n, snapshot = null) {
+  return cardCopy(n, alignmentSummary(snapshot));
 }
 
 export function renderResultStill(snapshot, w = 1080, h = 1920) {
@@ -16,8 +27,8 @@ export function renderResultStill(snapshot, w = 1080, h = 1920) {
   drawDesk(ctx, cssW, cssH);
 
   const layout = layoutDevice(DEVICES[snapshot.deviceId], cssW, cssH * 0.78);
-  // nudge device a bit lower to leave room for typography
-  const lift = cssH * 0.04;
+  // Nudge device to balance typography nicely for both portrait Phone and wide Switch
+  const lift = snapshot.deviceId === 'switch' ? cssH * 0.01 : cssH * 0.04;
   layout.oy += lift;
   layout.screen.y += lift;
   layout.film.y += lift;
@@ -66,12 +77,18 @@ export function renderResultStill(snapshot, w = 1080, h = 1920) {
     y: film.y + (d.y - snapshot.filmY) * scaleB,
     r: d.r * scaleB,
   }));
+
+  ctx.save();
+  roundedRectPath(ctx, film.x, film.y, film.w, film.h, film.r);
+  ctx.clip();
   drawDust(ctx, dust);
   drawBubbles(ctx, bubbles);
   ctx.restore();
+  ctx.restore();
 
   const n = snapshot.count;
-  const copy = cardCopy(n);
+  const align = alignmentSummary(snapshot);
+  const copy = cardCopy(n, align);
 
   ctx.textAlign = 'center';
   ctx.fillStyle = 'rgba(244,239,232,0.72)';
@@ -83,7 +100,7 @@ export function renderResultStill(snapshot, w = 1080, h = 1920) {
   ctx.fillStyle = 'rgba(244,239,232,0.45)';
   ctx.fillText('ピタフィルム', w / 2, 176);
 
-  const countY = layout.oy + layout.bodyH + 150;
+  const countY = Math.max(layout.oy + layout.bodyH + 150, h * 0.68);
   ctx.fillStyle = '#f4efe8';
   ctx.font = '600 200px "Avenir Next", "Futura", "Segoe UI", sans-serif';
   ctx.letterSpacing = '-0.04em';
@@ -93,12 +110,21 @@ export function renderResultStill(snapshot, w = 1080, h = 1920) {
   ctx.fillStyle = 'rgba(244,239,232,0.6)';
   ctx.fillText(n === 1 ? 'BUBBLE  ·  気泡' : 'BUBBLES  ·  気泡', w / 2, countY + 48);
 
+  const alignTag = align.perfect
+    ? 'DEAD STRAIGHT  ·  ピタリ'
+    : `${align.deg.toFixed(1)}° TILT  ·  ずれ ${align.offPx.toFixed(1)}`;
+  ctx.letterSpacing = '0.1em';
+  ctx.font = '400 22px "Avenir Next", "Hiragino Sans", sans-serif';
+  ctx.fillStyle = align.perfect ? 'rgba(180,240,210,0.78)' : 'rgba(244,239,232,0.44)';
+  ctx.fillText(alignTag, w / 2, countY + 86);
+
+  ctx.letterSpacing = '0.02em';
   ctx.font = '500 36px "Avenir Next", "Hiragino Sans", sans-serif';
   ctx.fillStyle = '#f4efe8';
-  ctx.fillText(copy.en, w / 2, countY + 130);
+  ctx.fillText(copy.en, w / 2, countY + 148);
   ctx.font = '400 28px "Hiragino Sans", "Yu Gothic UI", sans-serif';
   ctx.fillStyle = 'rgba(244,239,232,0.7)';
-  ctx.fillText(copy.ja, w / 2, countY + 172);
+  ctx.fillText(copy.ja, w / 2, countY + 190);
 
   return canvas;
 }

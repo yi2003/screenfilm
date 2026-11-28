@@ -1,20 +1,20 @@
 /** Timed autoplay used by the artifact recorder and ?demo=1. */
 export async function runDemo(game, { sleep }) {
   await sleep(900);
-  let tab = game.getTab();
+  const tab = game.getTab();
+  const fPeel = game.getFilm();
   game.synth.down(tab.x, tab.y);
-  const reach = Math.hypot(game.getFilm().w, game.getFilm().h) * 0.98;
-  const steps = 70;
+  const steps = 60;
   for (let i = 1; i <= steps; i++) {
     if (game.getPhase() !== 'peel') break;
     const t = i / steps;
     const ease = t * t * (3 - 2 * t);
-    const x = tab.x + 80 * ease + Math.sin(t * 5) * 6;
-    const y = tab.y + reach * 0.9 * ease;
+    const x = tab.x - fPeel.w * 0.65 * ease + Math.sin(t * 5) * 5;
+    const y = tab.y + fPeel.h * 0.94 * ease;
     game.synth.move(x, y);
-    await sleep(50);
+    await sleep(45);
   }
-  const end = { x: tab.x + 80, y: tab.y + reach * 0.9 };
+  const end = { x: tab.x - fPeel.w * 0.65, y: tab.y + fPeel.h * 0.94 };
   game.synth.up(end.x, end.y);
   if (game.getPhase() === 'peel') game.finishPeel();
   await sleep(500);
